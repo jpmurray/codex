@@ -199,8 +199,19 @@ impl Config {
         // `Config` instance.
         let codex_home = find_codex_home()?;
 
-        // Step 1: parse `config.toml` into a generic JSON value.
-        let mut root_value = load_config_as_toml(&codex_home)?;
+        // Determine the working directory for project config discovery
+        let working_dir = match &overrides.cwd {
+            Some(path) if path.is_absolute() => path.clone(),
+            Some(path) => {
+                let mut current = std::env::current_dir()?;
+                current.push(path);
+                current
+            }
+            None => std::env::current_dir()?,
+        };
+
+        // Step 1: parse `config.toml` into a generic JSON value, including project configs.
+        let mut root_value = load_config_with_project_overrides(&codex_home, &working_dir)?;
 
         // Step 2: apply the `-c` overrides.
         for (path, value) in cli_overrides.into_iter() {
@@ -256,6 +267,143 @@ pub fn load_config_as_toml(codex_home: &Path) -> std::io::Result<TomlValue> {
         Err(e) => {
             tracing::error!("Failed to read config.toml: {e}");
             Err(e)
+        }
+    }
+}
+
+/// Discover project-local config.toml files using the same search rules as
+/// project documentation. Returns paths ordered from repository root to the
+/// current working directory (inclusive).
+pub fn discover_project_config_paths(cwd: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut dir = cwd.to_path_buf();
+    if let Ok(canon) = dir.canonicalize() {
+        dir = canon;
+    }
+
+    // Build chain from cwd upwards and detect git root.
+    let mut chain: Vec<PathBuf> = vec![dir.clone()];
+    let mut git_root: Option<PathBuf> = None;
+    let mut cursor = dir.clone();
+    while let Some(parent) = cursor.parent() {
+        let git_marker = cursor.join(".git");
+        let git_exists = match std::fs::metadata(&git_marker) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+
+        if git_exists {
+            git_root = Some(cursor.clone());
+            break;
+        }
+
+        chain.push(parent.to_path_buf());
+        cursor = parent.to_path_buf();
+    }
+
+    let search_dirs: Vec<PathBuf> = if let Some(root) = git_root {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut saw_root = false;
+        for p in chain.iter().rev() {
+            if !saw_root {
+                if p == &root {
+                    saw_root = true;
+                } else {
+                    continue;
+                }
+            }
+            dirs.push(p.clone());
+        }
+        dirs
+    } else {
+        vec![cwd.to_path_buf()]
+    };
+
+    let mut found: Vec<PathBuf> = Vec::new();
+    for d in search_dirs {
+        let candidate = d.join(CONFIG_TOML_FILE);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(md) => {
+                let ft = md.file_type();
+                // Allow regular files and symlinks; opening will later fail for dangling links.
+                if ft.is_file() || ft.is_symlink() {
+                    found.push(candidate);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    Ok(found)
+}
+
+/// Load and merge project-local config files with the global config.
+/// Project configs take precedence over global config, with configs closer
+/// to the current working directory taking precedence over those closer to
+/// the repository root.
+pub fn load_config_with_project_overrides(
+    codex_home: &Path,
+    cwd: &Path,
+) -> std::io::Result<TomlValue> {
+    // Start with the global config
+    let mut config = load_config_as_toml(codex_home)?;
+
+    // Find and load project configs
+    let project_config_paths = discover_project_config_paths(cwd)?;
+
+    for project_config_path in project_config_paths {
+        tracing::debug!(
+            "Loading project config from: {}",
+            project_config_path.display()
+        );
+
+        match std::fs::read_to_string(&project_config_path) {
+            Ok(contents) => match toml::from_str::<TomlValue>(&contents) {
+                Ok(project_config) => {
+                    // Merge project config into the accumulated config
+                    merge_toml_values(&mut config, project_config);
+                }
+                Err(e) => {
+                    tracing::error!(
+                        "Failed to parse project config at {}: {e}",
+                        project_config_path.display()
+                    );
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+                }
+            },
+            Err(e) => {
+                tracing::error!(
+                    "Failed to read project config at {}: {e}",
+                    project_config_path.display()
+                );
+                return Err(e);
+            }
+        }
+    }
+
+    Ok(config)
+}
+
+/// Merge source TOML value into target, with source taking precedence.
+/// This performs a deep merge for tables, with source values overriding target values.
+fn merge_toml_values(target: &mut TomlValue, source: TomlValue) {
+    match (target, source) {
+        (TomlValue::Table(target_table), TomlValue::Table(source_table)) => {
+            for (key, value) in source_table {
+                match target_table.get_mut(&key) {
+                    Some(existing_value) => {
+                        merge_toml_values(existing_value, value);
+                    }
+                    None => {
+                        target_table.insert(key, value);
+                    }
+                }
+            }
+        }
+        (target_value, source_value) => {
+            // For non-table values, source completely replaces target
+            *target_value = source_value;
         }
     }
 }
@@ -1367,6 +1515,349 @@ trust_level = "trusted"
 "#
         );
         assert_eq!(contents, expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_discover_project_config_paths_no_git() -> std::io::Result<()> {
+        let temp_dir = TempDir::new().unwrap();
+        let cwd = temp_dir.path();
+
+        // Create a config.toml in the temp directory
+        std::fs::write(cwd.join("config.toml"), "model = \"gpt-4\"\n")?;
+
+        let paths = discover_project_config_paths(cwd)?;
+
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0], cwd.join("config.toml"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_discover_project_config_paths_with_git() -> std::io::Result<()> {
+        let temp_dir = TempDir::new().unwrap();
+        let git_root = temp_dir.path();
+        let sub_dir = git_root.join("sub");
+        let cwd = sub_dir.join("deeper");
+
+        // Create directory structure
+        std::fs::create_dir_all(&cwd)?;
+
+        // Create .git directory
+        std::fs::create_dir_all(git_root.join(".git"))?;
+
+        // Create config files at different levels
+        std::fs::write(git_root.join("config.toml"), "model = \"gpt-4\"\n")?;
+        std::fs::write(
+            sub_dir.join("config.toml"),
+            "approval_policy = \"ask_every_time\"\n",
+        )?;
+        std::fs::write(cwd.join("config.toml"), "sandbox_mode = \"enabled\"\n")?;
+
+        let paths = discover_project_config_paths(&cwd)?;
+
+        // Should find configs from git root to cwd
+        assert_eq!(paths.len(), 3);
+        assert_eq!(paths[0], git_root.join("config.toml"));
+        assert_eq!(paths[1], sub_dir.join("config.toml"));
+        assert_eq!(paths[2], cwd.join("config.toml"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_discover_project_config_paths_partial_configs() -> std::io::Result<()> {
+        let temp_dir = TempDir::new().unwrap();
+        let git_root = temp_dir.path();
+        let sub_dir = git_root.join("sub");
+        let cwd = sub_dir.join("deeper");
+
+        // Create directory structure
+        std::fs::create_dir_all(&cwd)?;
+
+        // Create .git directory
+        std::fs::create_dir_all(git_root.join(".git"))?;
+
+        // Create config files only in some directories
+        std::fs::write(git_root.join("config.toml"), "model = \"gpt-4\"\n")?;
+        // Skip sub_dir config
+        std::fs::write(cwd.join("config.toml"), "sandbox_mode = \"enabled\"\n")?;
+
+        let paths = discover_project_config_paths(&cwd)?;
+
+        // Should find only the existing configs
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], git_root.join("config.toml"));
+        assert_eq!(paths[1], cwd.join("config.toml"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_toml_values() {
+        use toml::Value as TomlValue;
+
+        let mut target = toml::from_str::<TomlValue>(
+            r#"
+            model = "gpt-4"
+            [mcp_servers.server1]
+            command = "old-command"
+            args = ["old-arg"]
+        "#,
+        )
+        .unwrap();
+
+        let source = toml::from_str::<TomlValue>(
+            r#"
+            approval_policy = "ask_every_time"
+            [mcp_servers.server1]
+            command = "new-command"
+            [mcp_servers.server2]
+            command = "server2-command"
+            args = ["server2-arg"]
+        "#,
+        )
+        .unwrap();
+
+        merge_toml_values(&mut target, source);
+
+        // Check that values are properly merged
+        assert_eq!(target.get("model").unwrap().as_str().unwrap(), "gpt-4");
+        assert_eq!(
+            target.get("approval_policy").unwrap().as_str().unwrap(),
+            "ask_every_time"
+        );
+
+        let mcp_servers = target.get("mcp_servers").unwrap().as_table().unwrap();
+        let server1 = mcp_servers.get("server1").unwrap().as_table().unwrap();
+        assert_eq!(
+            server1.get("command").unwrap().as_str().unwrap(),
+            "new-command"
+        );
+        assert_eq!(
+            server1.get("args").unwrap().as_array().unwrap()[0]
+                .as_str()
+                .unwrap(),
+            "old-arg"
+        );
+
+        let server2 = mcp_servers.get("server2").unwrap().as_table().unwrap();
+        assert_eq!(
+            server2.get("command").unwrap().as_str().unwrap(),
+            "server2-command"
+        );
+    }
+
+    #[test]
+    fn test_load_config_with_project_overrides() -> std::io::Result<()> {
+        let codex_home = TempDir::new().unwrap();
+        let project_dir = TempDir::new().unwrap();
+        let sub_dir = project_dir.path().join("sub");
+
+        std::fs::create_dir_all(&sub_dir)?;
+        std::fs::create_dir_all(project_dir.path().join(".git"))?;
+
+        // Create global config
+        std::fs::create_dir_all(codex_home.path())?;
+        std::fs::write(
+            codex_home.path().join("config.toml"),
+            r#"
+model = "gpt-4"
+[mcp_servers.global_server]
+command = "global-command"
+        "#,
+        )?;
+
+        // Create project configs
+        std::fs::write(
+            project_dir.path().join("config.toml"),
+            r#"
+approval_policy = "ask_every_time"
+[mcp_servers.project_server]
+command = "project-command"
+[mcp_servers.global_server]
+command = "overridden-command"
+        "#,
+        )?;
+
+        std::fs::write(
+            sub_dir.join("config.toml"),
+            r#"
+sandbox_mode = "enabled"
+[mcp_servers.local_server]
+command = "local-command"
+        "#,
+        )?;
+
+        let config = load_config_with_project_overrides(codex_home.path(), &sub_dir)?;
+
+        // Verify merged config
+        assert_eq!(config.get("model").unwrap().as_str().unwrap(), "gpt-4");
+        assert_eq!(
+            config.get("approval_policy").unwrap().as_str().unwrap(),
+            "ask_every_time"
+        );
+        assert_eq!(
+            config.get("sandbox_mode").unwrap().as_str().unwrap(),
+            "enabled"
+        );
+
+        let mcp_servers = config.get("mcp_servers").unwrap().as_table().unwrap();
+        assert_eq!(mcp_servers.len(), 3);
+
+        assert_eq!(
+            mcp_servers
+                .get("global_server")
+                .unwrap()
+                .as_table()
+                .unwrap()
+                .get("command")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            "overridden-command"
+        );
+        assert_eq!(
+            mcp_servers
+                .get("project_server")
+                .unwrap()
+                .as_table()
+                .unwrap()
+                .get("command")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            "project-command"
+        );
+        assert_eq!(
+            mcp_servers
+                .get("local_server")
+                .unwrap()
+                .as_table()
+                .unwrap()
+                .get("command")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            "local-command"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_end_to_end_project_config_loading() -> std::io::Result<()> {
+        let temp_dir = TempDir::new().unwrap();
+        let codex_home = temp_dir.path().join("codex_home");
+        let project_root = temp_dir.path().join("project");
+        let sub_dir = project_root.join("sub");
+
+        // Create directory structure
+        std::fs::create_dir_all(&codex_home)?;
+        std::fs::create_dir_all(&sub_dir)?;
+        std::fs::create_dir_all(project_root.join(".git"))?;
+
+        // Create global config
+        std::fs::write(
+            codex_home.join("config.toml"),
+            r#"
+model = "gpt-3.5-turbo"
+sandbox_mode = "enabled"
+
+[mcp_servers.global-server]
+command = "global-command"
+args = ["--global"]
+        "#,
+        )?;
+
+        // Create project root config - Laravel Boost example
+        std::fs::write(
+            project_root.join("config.toml"),
+            r#"
+model = "gpt-4"
+
+[mcp_servers.laravel-boost]
+command = "php"
+args = ["artisan", "boost:mcp"]
+
+[mcp_servers.global-server]
+command = "overridden-by-project"
+        "#,
+        )?;
+
+        // Create subdirectory config
+        std::fs::write(
+            sub_dir.join("config.toml"),
+            r#"
+approval_policy = "ask_every_time"
+
+[mcp_servers.local-dev-server]
+command = "npm"
+args = ["run", "dev-mcp"]
+        "#,
+        )?;
+
+        // Test loading from subdirectory
+        let config = load_config_with_project_overrides(&codex_home, &sub_dir)?;
+
+        // Verify the merging worked correctly
+        assert_eq!(config.get("model").unwrap().as_str().unwrap(), "gpt-4"); // from project root
+        assert_eq!(
+            config.get("sandbox_mode").unwrap().as_str().unwrap(),
+            "enabled"
+        ); // from global
+        assert_eq!(
+            config.get("approval_policy").unwrap().as_str().unwrap(),
+            "ask_every_time"
+        ); // from subdir
+
+        let mcp_servers = config.get("mcp_servers").unwrap().as_table().unwrap();
+        assert_eq!(mcp_servers.len(), 3);
+
+        // Laravel Boost server from project root
+        let laravel_boost = mcp_servers
+            .get("laravel-boost")
+            .unwrap()
+            .as_table()
+            .unwrap();
+        assert_eq!(
+            laravel_boost.get("command").unwrap().as_str().unwrap(),
+            "php"
+        );
+        let laravel_args = laravel_boost.get("args").unwrap().as_array().unwrap();
+        assert_eq!(laravel_args[0].as_str().unwrap(), "artisan");
+        assert_eq!(laravel_args[1].as_str().unwrap(), "boost:mcp");
+
+        // Global server overridden by project
+        let global_server = mcp_servers
+            .get("global-server")
+            .unwrap()
+            .as_table()
+            .unwrap();
+        assert_eq!(
+            global_server.get("command").unwrap().as_str().unwrap(),
+            "overridden-by-project"
+        );
+
+        // Local dev server from subdirectory
+        let local_server = mcp_servers
+            .get("local-dev-server")
+            .unwrap()
+            .as_table()
+            .unwrap();
+        assert_eq!(
+            local_server.get("command").unwrap().as_str().unwrap(),
+            "npm"
+        );
+
+        println!("✓ End-to-end test passed: Laravel Boost MCP configuration loaded successfully");
+        println!(
+            "  Model: {}",
+            config.get("model").unwrap().as_str().unwrap()
+        );
+        println!("  Laravel Boost MCP: {:?}", laravel_boost);
 
         Ok(())
     }
