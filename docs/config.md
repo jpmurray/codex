@@ -10,8 +10,47 @@ Codex supports several mechanisms for setting config values:
   - For consistency with `config.toml`, values are in TOML format rather than JSON format, so use `{a = 1, b = 2}` rather than `{"a": 1, "b": 2}`.
   - If `value` cannot be parsed as a valid TOML value, it is treated as a string value. This means that both `-c model="o3"` and `-c model=o3` are equivalent.
 - The `$CODEX_HOME/config.toml` configuration file where the `CODEX_HOME` environment value defaults to `~/.codex`. (Note `CODEX_HOME` will also be where logs and other Codex-related information are stored.)
+- **Project-local `config.toml` files** located anywhere from the Git repository root to the current working directory. These are discovered automatically and merged with the global config, with project configs taking precedence.
 
-Both the `--config` flag and the `config.toml` file support the following options:
+## Project-Local Configuration
+
+Codex supports project-specific configuration files in addition to the global `~/.codex/config.toml`. This enables per-project MCP server configurations that work seamlessly with IDE plugins.
+
+**How it works:**
+1. Codex searches for `config.toml` files from the Git repository root down to your current working directory
+2. All found configs are merged together, with more specific (closer to your working directory) configs taking precedence
+3. Project configs override global configs using deep merging (e.g., `mcp_servers` are merged, not replaced)
+
+**Example structure:**
+```
+my-laravel-project/               # Git repository root
+├── .git/
+├── config.toml                   # Project-level config
+├── app/
+│   └── Http/
+│       └── Controllers/
+│           ├── config.toml       # Directory-specific config  
+│           └── UserController.php
+```
+
+**Project root `config.toml` (Laravel Boost example):**
+```toml
+[mcp_servers.laravel-boost]
+command = "php"
+args = ["artisan", "boost:mcp"]
+```
+
+**Directory-specific `config.toml`:**
+```toml
+approval_policy = "ask_every_time"
+[mcp_servers.local-dev]
+command = "npm"
+args = ["run", "dev-mcp"]
+```
+
+When working in `app/Http/Controllers/`, both MCP servers (`laravel-boost` and `local-dev`) will be available, along with any servers defined in your global config.
+
+Both the `--config` flag and the `config.toml` files support the following options:
 
 ## model
 
